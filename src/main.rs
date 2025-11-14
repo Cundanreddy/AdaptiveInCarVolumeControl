@@ -1,138 +1,157 @@
-// src/main.rs (host simulation)
+// main.rs
+use std::env;
+use std::fs::File;
+use std::io::BufReader;
 use std::thread::sleep;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-const SAMPLE_RATE: usize = 48000;
-const CHUNK_SAMPLES: usize = 480; // 10 ms frames
-const L_DESIRED_DB: f32 = 75.0; // target perceived playback level
-const USER_OFFSET_DB: f32 = 0.0;
+use rodio::{Decoder, OutputStreamBuilder, Sink, Source, buffer::SamplesBuffer};
 
-fn speed_to_noise(speed_kmh: f32) -> f32 {
-    // simple model: noise increases with log(speed)
-    let a = 6.0;
-    let b = 40.0;
-    a * (speed_kmh + 1.0).ln() + b
-}
+mod adaptive_gain;
+use adaptive_gain::{
+    BASE_NOISE_DB, GAIN_SENSITIVITY, L_DESIRED_DB, Smoother, USER_OFFSET_DB, db_to_lin,
+    mock_get_cabin_noise_db, mock_get_speed_kmh, speed_to_noise,
+};
 
-struct Smoother {
-    value_db: f32,
-    tau_attack: f32,
-    tau_release: f32,
-    last_update: Instant,
-}
-
-impl Smoother {
-    fn new(init_db: f32, tau_attack: f32, tau_release: f32) -> Self {
-        Smoother {
-            value_db: init_db,
-            tau_attack,
-            tau_release,
-            last_update: Instant::now(),
-        }
+// Blocking HTTP fetch (returns None on any error)
+fn fetch_remote_state(url: &str) -> Option<(f32, f32)> {
+    // note: reqwest + serde_json are required in Cargo.toml
+    let resp = reqwest::blocking::get(url).ok()?;
+    if !resp.status().is_success() {
+        return None;
     }
-    fn step(&mut self, target_db: f32) -> f32 {
-        let now = Instant::now();
-        let dt = (now - self.last_update).as_secs_f32();
-        self.last_update = now;
-        if dt <= 0.0 { return self.value_db; }
-        let tau = if target_db < self.value_db {
-            // getting quieter -> release (slower)
-            self.tau_release
+    let json: serde_json::Value = resp.json().ok()?;
+    let cabin_db = json.get("cabin_db")?.as_f64()? as f32;
+    let speed_kmh = json.get("speed_kmh")?.as_f64()? as f32;
+    Some((cabin_db, speed_kmh))
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // ---------- config ----------
+    let input_path = "test_audio.wav";
+    let args: Vec<String> = env::args().collect();
+    let auto_mode = args.iter().any(|a| a == "--auto");
+
+    if !std::path::Path::new(input_path).exists() {
+        return Err(format!(
+            "Input file '{}' not found. Put a WAV file at this path or change `input_path`.",
+            input_path
+        )
+        .into());
+    }
+
+    // Remote UI endpoint (used in manual mode to fetch cabin_db/speed each chunk)
+    let remote_url =
+        std::env::var("SPEED_UI_URL").unwrap_or_else(|_| "http://127.0.0.1:5005/state".into());
+
+    // ---------- audio init ----------
+    let stream_handle = OutputStreamBuilder::open_default_stream()?;
+    let sink = Sink::connect_new(stream_handle.mixer());
+    let sink = std::sync::Arc::new(sink);
+
+    // ---------- decode and collect samples (f32) ----------
+    // We must read all samples since we need random access by chunk.
+    // Decoder yields f32 samples in [-1.0,1.0] when converted.
+    let file = BufReader::new(File::open(input_path)?);
+    let source = Decoder::new(file)?;
+    let sample_rate = source.sample_rate();
+    let channels = source.channels();
+    let samples_f32: Vec<f32> = source.collect();
+
+    // chunk_frames = ~0.1s
+    let chunk_frames = (sample_rate as usize / 10).max(1);
+    let chunk_size = chunk_frames * channels as usize; // interleaved samples per chunk
+    let total_chunks = samples_f32.len().div_ceil(chunk_size);
+
+    // Smoother for gain in dB: attack=0.1s, release=1.0s (as used previously)
+    let mut smoother = Smoother::new(0.0, 0.1, 1.0);
+
+    // Time tracking for mocks (auto mode)
+    let mut t = 0.0_f32;
+    let dt = chunk_frames as f32 / sample_rate as f32;
+
+    println!(
+        "Starting playback: '{}' ({} Hz, {} channels) — mode: {}",
+        input_path,
+        sample_rate,
+        channels,
+        if auto_mode {
+            "AUTO (mocked)"
         } else {
-            // getting louder -> attack (faster)
-            self.tau_attack
+            "MANUAL (remote UI poll)"
+        }
+    );
+
+    // main chunk loop — compute gain per chunk, apply, append, and sleep to pace playback
+    for i in 0..total_chunks {
+        // fetch inputs: either from mocks (auto) or remote UI (manual)
+        let (cabin_db, speed_kmh) = if auto_mode {
+            (mock_get_cabin_noise_db(t), mock_get_speed_kmh(t))
+        } else {
+            match fetch_remote_state(&remote_url) {
+                Some((c, s)) => (c, s),
+                None => {
+                    eprintln!(
+                        "[warn] failed to fetch remote state from {}, using last-known mock values",
+                        remote_url
+                    );
+                    (mock_get_cabin_noise_db(t), mock_get_speed_kmh(t))
+                }
+            }
         };
-        let alpha = 1.0 - (-dt / tau).exp();
-        self.value_db += alpha * (target_db - self.value_db);
-        self.value_db
-    }
-}
 
-fn db_to_lin(db: f32) -> f32 {
-    (10.0f32).powf(db / 20.0)
-}
+        // convert speed to noise model and combine with cabin_db (we use max as before)
+        let speed_noise_db = speed_to_noise(speed_kmh);
+        let noise_db: f32 = cabin_db.max(speed_noise_db);
 
-// Simple soft limiter: if |sample| > threshold => compress to avoid clip
-fn soft_limit(sample: f32, threshold: f32) -> f32 {
-    let abs = sample.abs();
-    if abs <= threshold { sample }
-    else {
-        let sign = sample.signum();
-        // gentle compression beyond threshold (e.g., sqrt curve)
-        let exceeded = (abs - threshold) / (1.0 + abs - threshold);
-        sign * (threshold + exceeded)
-    }
-}
+        // compute raw gain in dB and clamp it
+        // Previous behaviour tried to maintain a target playback level: gain = L_DESIRED - noise.
+        // To make volume increase with speed/noise we compute a baseline gain at a
+        // reference (quiet cabin) and then add a scaled boost proportional to
+        // how much the measured noise is above that baseline.
+        let baseline_noise_db = BASE_NOISE_DB;
+        let sensitivity = GAIN_SENSITIVITY; // how many dB playback gain per 1 dB noise increase
+        let base_gain_db = L_DESIRED_DB - baseline_noise_db;
+        let mut gain_db_raw =
+            base_gain_db + sensitivity * (noise_db - baseline_noise_db) + USER_OFFSET_DB;
+        // keep gain within reasonable bounds to avoid extreme boosting
+        gain_db_raw = gain_db_raw.clamp(-24.0, 24.0);
 
-fn apply_gain_and_limit(input: &[i16], gain_lin: f32) -> Vec<i16> {
-    let mut out = Vec::with_capacity(input.len());
-    let max_i16 = i16::MAX as f32;
-    let threshold = 0.98 * max_i16;
-    for &s in input {
-        let s_f = s as f32;
-        let mut o = s_f * gain_lin;
-        o = soft_limit(o, threshold);
-        // clamp
-        let o_clamped = o.max(-max_i16).min(max_i16);
-        out.push(o_clamped as i16);
-    }
-    out
-}
-
-fn mock_get_cabin_noise_db(t: f32) -> f32 {
-    // simulate a varying cabin noise in dB SPL
-    // base 60 dB, plus slow sine modulation + transient bumps
-    let base = 60.0;
-    base + 5.0 * (0.2 * t).sin() + 8.0 * (0.5 * t).sin()
-}
-
-fn mock_get_speed_kmh(t: f32) -> f32 {
-    // simulate speed between 0 and 120
-    60.0 + 40.0 * (0.05 * t).sin()
-}
-
-fn main() {
-    let mut smoother = Smoother::new(0.0, 0.1, 1.0); // tau_attack=0.1s, tau_release=1s
-    let mut t = 0.0f32;
-    let dt = CHUNK_SAMPLES as f32 / SAMPLE_RATE as f32;
-    for _iter in 0..1000 {
-        // 1) read simulated sensors
-        let cabin_db = mock_get_cabin_noise_db(t);
-        let speed = mock_get_speed_kmh(t);
-        let speed_noise = speed_to_noise(speed);
-        let noise_db = cabin_db.max(speed_noise);
-
-        // 2) compute raw gain dB
-        let gain_db_raw = L_DESIRED_DB - noise_db + USER_OFFSET_DB;
-
-        // clamp gain_db within reasonable bounds
-        let gain_db_raw = gain_db_raw.max(-24.0).min(24.0);
-
-        // 3) smooth
+        // smooth and convert to linear
         let gain_db = smoother.step(gain_db_raw);
-
-        // 4) convert to linear
         let gain_lin = db_to_lin(gain_db);
 
-        // 5) simulate input audio chunk (sine)
-        let mut chunk = vec![0i16; CHUNK_SAMPLES];
-        for n in 0..CHUNK_SAMPLES {
-            let sample = 0.4 * (2.0 * std::f32::consts::PI * 1000.0 * (t + n as f32 / SAMPLE_RATE as f32)).sin() ;
-            chunk[n] = (sample * i16::MAX as f32) as i16;
+        // slice chunk, apply gain and clamp to [-1.0,1.0]
+        let start = i * chunk_size;
+        let end = ((i + 1) * chunk_size).min(samples_f32.len());
+        if start >= end {
+            break;
         }
 
-        // 6) apply
-        let out_chunk: Vec<i16> = apply_gain_and_limit(&chunk, gain_lin);
-
-        // here you'd send out_chunk to audio device / DMA
-
-        // logging (print every 50 iter)
-        if _iter % 50 == 0 {
-            println!("t={:.2}s speed={:.1} km/h cabin_db={:.1} noise_db={:.1} gain_db={:.2} gain_lin={:.3}",
-                t, speed, cabin_db, noise_db, gain_db, gain_lin);
+        let mut chunk = Vec::with_capacity(end - start);
+        for &s in &samples_f32[start..end] {
+            chunk.push((s * gain_lin).clamp(-1.0_f32, 1.0_f32));
         }
 
+        // create samples buffer (interleaved samples) and append
+        let src = SamplesBuffer::new(channels, sample_rate, chunk);
+        sink.append(src);
+
+        // Print live status (kept short)
+        println!(
+            "[{:>6.2}s] speed={:>5.1} km/h, cabin={:>5.1} dB, gain_db={:>+5.2} dB, gain_lin={:.3}",
+            t, speed_kmh, noise_db, gain_db, gain_lin
+        );
+
+        // advance time for mocks & pace appending to avoid queue blowout
         t += dt;
-        sleep(Duration::from_secs_f32(dt)); // simulate real time
+        sleep(Duration::from_secs_f32(dt));
     }
+
+    // Wait until playback ends
+    sink.sleep_until_end();
+    println!("✅ Playback finished.");
+    Ok(())
 }
+
+mod test;
